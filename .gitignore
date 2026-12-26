@@ -1,0 +1,45 @@
+# --- Build output ---
+/build/
+/dist/
+/out/
+/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.app
+
+# --- IDE ---
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# --- Local toolchain (installed by scripts/bootstrap-toolchain.ps1) ---
+/.toolchain/
+
+# --- Pinned third-party checkouts (fetched by scripts/fetch-deps.ps1) ---
+/third_party/autoremesher/
+
+# --- Python ---
+__pycache__/
+*.pyc
+.venv/
+
+# --- Test / benchmark output ---
+/tests/out/
+/benchmarks/out/
+
+# --- OS ---
+Thumbs.db
+.DS_Store
+
+# --- Local logs ---
+/aqtinstall.log

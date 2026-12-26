@@ -1,0 +1,41 @@
+Retopologizer
+Copyright (c) 2026 Retopologizer contributors
+Licensed under the MIT License (see LICENSE).
+
+This product includes software developed by third parties. Their licenses and
+notices are reproduced or referenced below.
+
+--------------------------------------------------------------------------------
+AutoRemesher 1.2.0
+https://github.com/huxingyi/autoremesher
+License: MIT
+Copyright (c) 2026 Dust3D Project <jeremy-at-dust3d dot org>.
+
+The AutoRemesher core (src/AutoRemesher, src/quadmeshgenerator.*) is used as the
+primary quad-remeshing engine. The MIT text in LICENSE applies equally to this
+component with the copyright notice above preserved.
+
+--------------------------------------------------------------------------------
+oneTBB (bundled third-party/tbb)
+https://github.com/oneapi-src/oneTBB
+License: Apache License 2.0
+Built statically for internal use.
+
+--------------------------------------------------------------------------------
+Eigen (bundled third-party/eigen)
+https://gitlab.com/libeigen/eigen
+License: Mozilla Public License 2.0 (with portions under BSD-3-Clause)
+
+--------------------------------------------------------------------------------
+meshoptimizer (bundled third-party/meshoptimizer)
+https://github.com/zeux/meshoptimizer
+License: MIT
+Copyright (c) 2016-2026 Arseny Kapoulkine
+
+--------------------------------------------------------------------------------
+isotropicremesher (bundled third-party/isotropicremesher)
+Distributed as part of AutoRemesher under the MIT License.
+
+--------------------------------------------------------------------------------
+Full license texts for third-party components are available in their respective
+directories under third_party/.
