@@ -3,6 +3,7 @@
 #include "update_checker.hpp"
 
 #include "retopologizer/engines/autoremesher_engine.hpp"
+#include "retopologizer/engines/external_command_engine.hpp"
 #include "retopologizer/io/obj_io.hpp"
 #include "retopologizer/pipeline/remesh_pipeline.hpp"
 
@@ -22,6 +23,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
@@ -41,16 +43,51 @@
 namespace {
 
 RemeshOutcome runJob(const retopo::Mesh& input, const retopo::RemeshParams& params,
-    bool repairInput)
+    bool repairInput, const QString& engineMode, const QString& enginePath)
 {
     RemeshOutcome outcome;
     const auto start = std::chrono::steady_clock::now();
 
-    retopo::AutoRemesherEngine engine;
+    std::vector<std::unique_ptr<retopo::IRemesherEngine>> owned;
+    std::vector<retopo::IRemesherEngine*> engines;
+
+    auto addAuto = [&]() {
+        owned.push_back(std::make_unique<retopo::AutoRemesherEngine>());
+        engines.push_back(owned.back().get());
+    };
+    auto addInstant = [&](bool required) {
+        const std::string exe = retopo::findEngineExecutable(
+            enginePath.toStdString(),
+            { "Instant Meshes.exe", "InstantMeshes.exe", "instant-meshes.exe",
+                "instant_meshes.exe", "Instant Meshes", "instant-meshes" });
+        if (exe.empty()) {
+            if (required) {
+                outcome.ok = false;
+                outcome.diagnostics = QStringLiteral(
+                    "Instant Meshes executable not found. Set an engine path or place "
+                    "InstantMeshes.exe next to Retopologizer.");
+            }
+            return !required;
+        }
+        owned.push_back(std::make_unique<retopo::ExternalCommandEngine>(
+            "instant-meshes", exe, retopo::instantMeshesDefaultArgs()));
+        engines.push_back(owned.back().get());
+        return true;
+    };
+
+    if (engineMode == QStringLiteral("instant-meshes")) {
+        if (!addInstant(true))
+            return outcome;
+    } else {
+        addAuto();
+        if (engineMode == QStringLiteral("auto-fallback"))
+            addInstant(false);
+    }
+
     retopo::PipelineOptions options;
     options.params = params;
     options.repairInput = repairInput;
-    const auto pipeline = retopo::runPipeline(engine, input, options);
+    const auto pipeline = retopo::runPipeline(engines, input, options);
 
     outcome.seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - start)
@@ -63,6 +100,7 @@ RemeshOutcome runJob(const retopo::Mesh& input, const retopo::RemeshParams& para
     outcome.attempts = pipeline.attempts;
     outcome.score = pipeline.score;
     outcome.targetQuads = params.targetQuads;
+    outcome.engineName = QString::fromStdString(pipeline.engineName);
     outcome.diagnostics = QString::fromStdString(pipeline.result.diagnostics);
     outcome.summary = QString::fromStdString(pipeline.summary);
     outcome.repairSummary = QString::fromStdString(pipeline.repairSummary);
@@ -119,6 +157,27 @@ void MainWindow::buildUi()
     m_modelType->addItem(QStringLiteral("Organic"));
     m_modelType->addItem(QStringLiteral("Hard surface"));
     form->addRow(QStringLiteral("Model type"), m_modelType);
+
+    m_engine = new QComboBox(paramsGroup);
+    m_engine->addItem(QStringLiteral("AutoRemesher"), QStringLiteral("autoremesher"));
+    m_engine->addItem(QStringLiteral("Auto + Instant Meshes fallback"),
+        QStringLiteral("auto-fallback"));
+    m_engine->addItem(QStringLiteral("Instant Meshes (external)"),
+        QStringLiteral("instant-meshes"));
+    m_engine->setToolTip(QStringLiteral(
+        "AutoRemesher is the built-in engine. Instant Meshes is used only when "
+        "an InstantMeshes executable is found (or selected)."));
+    form->addRow(QStringLiteral("Engine"), m_engine);
+
+    auto* enginePathRow = new QWidget(paramsGroup);
+    auto* enginePathLayout = new QHBoxLayout(enginePathRow);
+    enginePathLayout->setContentsMargins(0, 0, 0, 0);
+    m_enginePath = new QLineEdit(enginePathRow);
+    m_enginePath->setPlaceholderText(QStringLiteral("InstantMeshes.exe (optional)"));
+    auto* browseEngine = new QPushButton(QStringLiteral("Browse…"), enginePathRow);
+    enginePathLayout->addWidget(m_enginePath, 1);
+    enginePathLayout->addWidget(browseEngine);
+    form->addRow(QStringLiteral("Engine path"), enginePathRow);
 
     m_adaptivity = new QDoubleSpinBox(paramsGroup);
     m_adaptivity->setRange(0.0, 1.0);
@@ -248,6 +307,7 @@ void MainWindow::buildUi()
         [this]() { showResultView(true); });
     connect(m_updateButton, &QPushButton::clicked, this,
         &MainWindow::checkForUpdates);
+    connect(browseEngine, &QPushButton::clicked, this, &MainWindow::browseEnginePath);
 }
 
 void MainWindow::setTargetQuads(int quads)
@@ -318,6 +378,15 @@ void MainWindow::openFile()
         loadMesh(path);
 }
 
+void MainWindow::browseEnginePath()
+{
+    const QString path = QFileDialog::getOpenFileName(this,
+        QStringLiteral("Select remeshing engine executable"), QString(),
+        QStringLiteral("Executables (*.exe);;All files (*)"));
+    if (!path.isEmpty())
+        m_enginePath->setText(path);
+}
+
 void MainWindow::saveFile()
 {
     if (!m_hasResult)
@@ -362,6 +431,8 @@ void MainWindow::startRemesh()
     const retopo::Mesh input = m_inputMesh;
     const retopo::RemeshParams params = currentParams();
     const bool repair = m_repairCheck->isChecked();
+    const QString engineMode = m_engine->currentData().toString();
+    const QString enginePath = m_enginePath->text().trimmed();
 
     if (!m_watcher) {
         m_watcher = new QFutureWatcher<RemeshOutcome>(this);
@@ -372,8 +443,8 @@ void MainWindow::startRemesh()
         });
     }
 
-    m_watcher->setFuture(QtConcurrent::run([input, params, repair]() {
-        return runJob(input, params, repair);
+    m_watcher->setFuture(QtConcurrent::run([input, params, repair, engineMode, enginePath]() {
+        return runJob(input, params, repair, engineMode, enginePath);
     }));
 }
 
@@ -382,7 +453,8 @@ void MainWindow::runRemeshBlocking()
     if (!m_hasInput)
         return;
     const RemeshOutcome outcome = runJob(
-        m_inputMesh, currentParams(), m_repairCheck->isChecked());
+        m_inputMesh, currentParams(), m_repairCheck->isChecked(),
+        m_engine->currentData().toString(), m_enginePath->text().trimmed());
     handleOutcome(outcome);
 }
 
@@ -408,10 +480,11 @@ void MainWindow::handleOutcome(const RemeshOutcome& outcome)
     m_showResultButton->setEnabled(true);
     updateQualityLabels(outcome);
 
-    log(QStringLiteral("Done in %1 s (%2 attempt(s), score %3)")
+    log(QStringLiteral("Done in %1 s (%2 attempt(s), score %3, engine %4)")
             .arg(outcome.seconds, 0, 'f', 2)
             .arg(outcome.attempts)
-            .arg(outcome.score, 0, 'f', 1));
+            .arg(outcome.score, 0, 'f', 1)
+            .arg(outcome.engineName.isEmpty() ? QStringLiteral("unknown") : outcome.engineName));
     if (outcome.repaired && !outcome.repairSummary.isEmpty())
         log(outcome.repairSummary);
     if (!outcome.summary.isEmpty())
@@ -442,7 +515,8 @@ void MainWindow::updateQualityLabels(const RemeshOutcome& outcome)
                     ? (s.closed ? QStringLiteral("closed, valid")
                                 : QStringLiteral("open, valid"))
                     : QStringLiteral("has defects")));
-    m_engineLabel->setText(QStringLiteral("%1 quads · %2 attempts · score %3 · %4 s")
+    m_engineLabel->setText(QStringLiteral("%1 · %2 quads · %3 attempts · score %4 · %5 s")
+            .arg(outcome.engineName.isEmpty() ? QStringLiteral("engine") : outcome.engineName)
             .arg(m_resultMesh.quadCount())
             .arg(outcome.attempts)
             .arg(outcome.score, 0, 'f', 1)
@@ -458,6 +532,8 @@ void MainWindow::setBusy(bool busy)
                                  : QStringLiteral("Remesh It"));
     m_targetQuads->setEnabled(!busy);
     m_modelType->setEnabled(!busy);
+    m_engine->setEnabled(!busy);
+    m_enginePath->setEnabled(!busy);
     m_adaptivity->setEnabled(!busy);
     m_anisotropy->setEnabled(!busy);
     m_sharpEdge->setEnabled(!busy);
@@ -587,27 +663,15 @@ void MainWindow::handleUpdateCheck(const UpdateInfo& info)
         return;
     }
 
-    log(QStringLiteral("Update available: %1 (current %2)")
+    log(QStringLiteral("Update available: %1 (current %2). Downloading and installing...")
             .arg(info.version, UpdateChecker::currentVersion()));
     statusBar()->showMessage(
-        QStringLiteral("Update available: %1").arg(info.version));
+        QStringLiteral("Update available: %1 - downloading...").arg(info.version));
     if (!m_interactive)
         return;
 
-    QMessageBox box(this);
-    box.setWindowTitle(QStringLiteral("Update available"));
-    box.setIcon(QMessageBox::Information);
-    box.setText(QStringLiteral("Retopologizer %1 is available (you have %2).")
-            .arg(info.version, UpdateChecker::currentVersion()));
-    box.setInformativeText(info.notes.isEmpty()
-            ? QStringLiteral("Download and install it now?")
-            : info.notes.left(2000));
-    QPushButton* install = box.addButton(QStringLiteral("Download && install"),
-        QMessageBox::AcceptRole);
-    box.addButton(QStringLiteral("Later"), QMessageBox::RejectRole);
-    box.exec();
-    if (box.clickedButton() == install)
-        downloadUpdate(info);
+    // User explicitly clicked "Check for updates"; automatically pull and apply.
+    downloadUpdate(info);
 }
 
 void MainWindow::downloadUpdate(const UpdateInfo& info)
@@ -685,6 +749,7 @@ bool MainWindow::writeReport(const QString& path)
         << "====================\n\n"
         << "input: " << m_inputPath.toStdString() << "\n"
         << "target_quads: " << o.targetQuads << "\n"
+        << "engine: " << o.engineName.toStdString() << "\n"
         << "repaired_input: " << yesNo(o.repaired) << "\n";
     if (o.repaired && !o.repairSummary.isEmpty())
         out << "repair_summary: " << o.repairSummary.toStdString() << "\n";

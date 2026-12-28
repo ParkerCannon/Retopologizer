@@ -1,4 +1,5 @@
 #include "retopologizer/engines/autoremesher_engine.hpp"
+#include "retopologizer/engines/external_command_engine.hpp"
 #include "retopologizer/eval/mesh_stats.hpp"
 #include "retopologizer/io/obj_io.hpp"
 #include "retopologizer/pipeline/remesh_pipeline.hpp"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,11 @@ struct Args {
     std::string csv;
     double targetRatio = 0.25;
     bool targetQuadsExplicit = false;
+
+    std::string engine = "autoremesher"; // autoremesher|instant-meshes|external|auto
+    std::string enginePath;
+    std::string fallbackEngine = "none"; // none|instant-meshes|external
+    std::string fallbackPath;
 
     retopo::RemeshParams params;
     bool quiet = false;
@@ -69,6 +76,10 @@ void printUsage()
         "      --sharp-edge <deg>    Sharp edge threshold (default 90)\n"
         "      --smooth-normal <deg> Smooth normal threshold (default 0)\n"
         "      --hard-surface        Tune for hard-surface / CAD input\n"
+        "      --engine <name>       Engine: autoremesher|instant-meshes|external|auto (default autoremesher)\n"
+        "      --engine-path <path>  Executable for instant-meshes/external engine\n"
+        "      --fallback-engine <n> Fallback: none|instant-meshes|external (default none)\n"
+        "      --fallback-path <p>   Executable for fallback engine\n"
         "      --report <path>       Write a text quality report\n"
         "      --input-dir <dir>     Batch mode: remesh every .obj in <dir>\n"
         "      --out-dir <dir>       Batch mode: write <name>_retopo.obj here\n"
@@ -188,6 +199,22 @@ bool parseArgs(int argc, char** argv, Args& args)
             }
         } else if (a == "--hard-surface") {
             args.params.modelType = retopo::ModelType::HardSurface;
+        } else if (a == "--engine") {
+            const char* v = next("--engine");
+            if (!v) return false;
+            args.engine = v;
+        } else if (a == "--engine-path") {
+            const char* v = next("--engine-path");
+            if (!v) return false;
+            args.enginePath = v;
+        } else if (a == "--fallback-engine") {
+            const char* v = next("--fallback-engine");
+            if (!v) return false;
+            args.fallbackEngine = v;
+        } else if (a == "--fallback-path") {
+            const char* v = next("--fallback-path");
+            if (!v) return false;
+            args.fallbackPath = v;
         } else if (a == "--quiet") {
             args.quiet = true;
         } else if (a == "--no-retry") {
@@ -200,6 +227,83 @@ bool parseArgs(int argc, char** argv, Args& args)
         }
     }
     return true;
+}
+
+struct EngineSet {
+    std::unique_ptr<retopo::AutoRemesherEngine> autoRemesher;
+    std::unique_ptr<retopo::ExternalCommandEngine> primaryExternal;
+    std::unique_ptr<retopo::ExternalCommandEngine> fallbackExternal;
+    std::vector<retopo::IRemesherEngine*> engines;
+    std::string description;
+};
+
+static std::unique_ptr<retopo::ExternalCommandEngine> makeExternal(
+    const std::string& kind, const std::string& explicitPath)
+{
+    const std::vector<std::string> names = {
+        "Instant Meshes.exe", "InstantMeshes.exe", "instant-meshes.exe",
+        "instant_meshes.exe", "Instant Meshes", "instant-meshes" };
+    const std::string exe = (kind == "external")
+        ? explicitPath
+        : retopo::findEngineExecutable(explicitPath, names);
+    if (exe.empty())
+        return nullptr;
+    const std::string name = (kind == "external") ? "external" : "instant-meshes";
+    return std::make_unique<retopo::ExternalCommandEngine>(name, exe,
+        retopo::instantMeshesDefaultArgs());
+}
+
+static EngineSet buildEngines(const Args& args)
+{
+    EngineSet set;
+    auto addAuto = [&]() {
+        if (!set.autoRemesher)
+            set.autoRemesher = std::make_unique<retopo::AutoRemesherEngine>();
+        set.engines.push_back(set.autoRemesher.get());
+    };
+    auto addExternal = [&](const std::string& kind, const std::string& path, bool fallback) {
+        auto engine = makeExternal(kind, path);
+        if (!engine)
+            return false;
+        retopo::IRemesherEngine* ptr = engine.get();
+        if (fallback)
+            set.fallbackExternal = std::move(engine);
+        else
+            set.primaryExternal = std::move(engine);
+        set.engines.push_back(ptr);
+        return true;
+    };
+
+    const std::string engine = args.engine.empty() ? "autoremesher" : args.engine;
+    if (engine == "autoremesher") {
+        addAuto();
+    } else if (engine == "instant-meshes" || engine == "external") {
+        if (!addExternal(engine, args.enginePath, false)) {
+            // Caller will report missing executable.
+        }
+    } else if (engine == "auto") {
+        addAuto();
+        addExternal("instant-meshes", args.enginePath, true);
+    } else {
+        // Unknown name: fall back to autoremesher for safety.
+        addAuto();
+    }
+
+    if (args.fallbackEngine == "instant-meshes" || args.fallbackEngine == "external") {
+        // Avoid duplicating the same external engine pointer.
+        const bool alreadyExternal = set.primaryExternal || set.fallbackExternal;
+        if (!alreadyExternal || args.fallbackEngine == "external")
+            addExternal(args.fallbackEngine, args.fallbackPath, true);
+        else if (!set.fallbackExternal)
+            addExternal(args.fallbackEngine, args.fallbackPath, true);
+    }
+
+    for (std::size_t i = 0; i < set.engines.size(); ++i) {
+        if (i)
+            set.description += " -> ";
+        set.description += set.engines[i]->name();
+    }
+    return set;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +369,12 @@ int runBatch(const Args& args)
     std::printf("%-18s %8s %8s %8s %7s %6s %4s %5s %7s\n",
         "----", "-------", "-----", "-----", "------", "------", "----", "-----", "----");
 
-    retopo::AutoRemesherEngine engine;
+    EngineSet engineSet = buildEngines(args);
+    if (engineSet.engines.empty()) {
+        std::fprintf(stderr, "Error: no remeshing engine available (check --engine/--engine-path)\n");
+        return 2;
+    }
+    std::printf("Engine: %s\n\n", engineSet.description.c_str());
     std::vector<Row> rows;
     int failures = 0;
     double totalSeconds = 0.0;
@@ -295,7 +404,7 @@ int runBatch(const Args& args)
         options.repairInput = !args.noRepair;
 
         const auto start = std::chrono::steady_clock::now();
-        const auto pipeline = retopo::runPipeline(engine, input, options, nullptr, nullptr);
+        const auto pipeline = retopo::runPipeline(engineSet.engines, input, options, nullptr, nullptr);
         const double seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - start)
                                    .count();
@@ -419,7 +528,14 @@ int main(int argc, char** argv)
 
     args.params.quiet = args.quiet;
 
-    retopo::AutoRemesherEngine engine;
+    EngineSet engineSet = buildEngines(args);
+    if (engineSet.engines.empty()) {
+        std::fprintf(stderr, "Error: no remeshing engine available (check --engine/--engine-path)\n");
+        return 2;
+    }
+    if (!args.quiet)
+        std::printf("Engine: %s\n", engineSet.description.c_str());
+
     ProgressState progress;
 
     retopo::PipelineOptions options;
@@ -427,7 +543,7 @@ int main(int argc, char** argv)
     options.allowRetry = !args.noRetry;
     options.repairInput = !args.noRepair;
 
-    const auto pipeline = retopo::runPipeline(engine, input, options,
+    const auto pipeline = retopo::runPipeline(engineSet.engines, input, options,
         args.quiet ? nullptr : &onProgress,
         args.quiet ? nullptr : &progress);
     const auto& result = pipeline.result;
@@ -460,10 +576,15 @@ int main(int argc, char** argv)
         outStats.quadRatio * 100.0,
         outStats.closed ? "closed" : "open",
         outStats.structurallySound ? "valid" : "defects");
-    std::printf("Engine : %d attempt(s), score %.1f\n",
+    std::printf("Engine : %s (%d attempt(s), score %.1f)\n",
+        pipeline.engineName.empty() ? "unknown" : pipeline.engineName.c_str(),
         pipeline.attempts, pipeline.score);
     if (pipeline.repaired)
         std::printf("Repair : %s\n", pipeline.repairSummary.c_str());
+    if (pipeline.fidelity.valid)
+        std::printf("Fidelity: max %.6g (ratio %.4g), mean %.6g, ref->out max %.6g\n",
+            pipeline.fidelity.maxDistance, pipeline.fidelity.maxDistanceRatio,
+            pipeline.fidelity.meanDistance, pipeline.fidelity.maxDistanceToCandidate);
     std::printf("Time  : %.2f s\n", wallSeconds);
 
     if (!args.report.empty()) {
@@ -495,8 +616,18 @@ int main(int argc, char** argv)
             << "repaired_input: " << (pipeline.repaired ? "yes" : "no") << "\n";
         if (pipeline.repaired)
             out << "repair_summary: " << pipeline.repairSummary << "\n";
-        out << "attempts: " << pipeline.attempts << "\n"
-            << "wall_seconds: " << wallSeconds << "\n\n";
+        out << "engine: " << pipeline.engineName << "\n"
+            << "attempts: " << pipeline.attempts << "\n"
+            << "reprojected: " << (pipeline.reprojected ? "yes" : "no") << "\n";
+        if (pipeline.fidelity.valid) {
+            out << "fidelity_max: " << pipeline.fidelity.maxDistance << "\n"
+                << "fidelity_max_ratio: " << pipeline.fidelity.maxDistanceRatio << "\n"
+                << "fidelity_mean: " << pipeline.fidelity.meanDistance << "\n"
+                << "fidelity_rms: " << pipeline.fidelity.rmsDistance << "\n"
+                << "fidelity_ref_to_output_max: " << pipeline.fidelity.maxDistanceToCandidate << "\n"
+                << "fidelity_ref_to_output_mean: " << pipeline.fidelity.meanDistanceToCandidate << "\n";
+        }
+        out << "wall_seconds: " << wallSeconds << "\n\n";
 
         auto writeStats = [&out](const char* prefix, const retopo::MeshStats& s) {
             out << prefix << "quad_ratio: " << s.quadRatio << "\n"

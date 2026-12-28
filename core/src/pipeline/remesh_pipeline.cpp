@@ -127,7 +127,8 @@ double scoreResult(const MeshStats& stats, bool ok, int targetQuads)
     return std::clamp(score, 0.0, 100.0);
 }
 
-PipelineResult runPipeline(IRemesherEngine& engine, const Mesh& input,
+PipelineResult runPipeline(const std::vector<IRemesherEngine*>& engines,
+    const Mesh& input,
     const PipelineOptions& options,
     ProgressFn progress, void* tag)
 {
@@ -143,62 +144,114 @@ PipelineResult runPipeline(IRemesherEngine& engine, const Mesh& input,
     }
 
     const int maxAttempts = std::max(1, options.maxAttempts);
-    RemeshParams current = options.params;
     double bestScore = -1.0;
     int bestAttempt = -1;
+    bool haveUsable = false;
 
-    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
-        RemeshResult result = engine.run(working, current, progress, tag);
+    for (std::size_t engineIndex = 0; engineIndex < engines.size(); ++engineIndex) {
+        IRemesherEngine* engine = engines[engineIndex];
+        if (!engine)
+            continue;
 
-        AttemptInfo info;
-        info.attempt = attempt;
-        info.params = current;
-        info.ok = result.ok;
-        if (result.ok)
-            info.stats = computeStats(result.mesh);
-        info.score = scoreResult(info.stats, result.ok, current.targetQuads);
+        // If we already have a non-pathological result, don't spend time on
+        // later fallback engines.
+        if (engineIndex > 0 && haveUsable)
+            break;
+        if (engineIndex > 0 && !out.log.empty())
+            out.usedFallback = true;
 
-        const bool pathological = isPathological(
-            result, info.stats, current.targetQuads, options);
+        RemeshParams current = options.params;
+        for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+            RemeshResult result = engine->run(working, current, progress, tag);
 
-        out.log.push_back(info);
-        out.attempts = attempt;
+            AttemptInfo info;
+            info.attempt = static_cast<int>(out.log.size()) + 1;
+            info.engine = engine->name() ? engine->name() : "";
+            info.params = current;
+            info.ok = result.ok;
+            if (result.ok)
+                info.stats = computeStats(result.mesh);
+            info.score = scoreResult(info.stats, result.ok, current.targetQuads);
 
-        if (info.score > bestScore) {
-            bestScore = info.score;
-            bestAttempt = attempt;
-            out.result = result;
-            out.score = info.score;
+            const bool pathological = isPathological(
+                result, info.stats, current.targetQuads, options);
+
+            out.log.push_back(info);
+            out.attempts = static_cast<int>(out.log.size());
+
+            if (info.score > bestScore) {
+                bestScore = info.score;
+                bestAttempt = info.attempt;
+                out.result = result;
+                out.score = info.score;
+                out.engineName = info.engine;
+            }
+
+            if (!pathological)
+                haveUsable = true;
+
+            if (!options.allowRetry || attempt >= maxAttempts)
+                break;
+            if (!pathological)
+                break;
+
+            RemeshParams next = makeFallback(current, info.stats, current.targetQuads);
+            if (sameParams(next, current))
+                break;
+
+            out.log.back().note = describeRetry(current, next, info.stats, current.targetQuads);
+            out.usedFallback = true;
+            current = next;
         }
+    }
 
-        if (!options.allowRetry || attempt >= maxAttempts)
-            break;
-        if (!pathological)
-            break;
-
-        RemeshParams next = makeFallback(current, info.stats, current.targetQuads);
-        if (sameParams(next, current))
-            break;
-
-        out.log.back().note = describeRetry(current, next, info.stats, current.targetQuads);
-        out.usedFallback = true;
-        current = next;
+    if (out.result.ok && !out.result.mesh.empty()) {
+        if (options.reprojectToInput) {
+            out.result.mesh = reprojectToReference(out.result.mesh, working);
+            out.reprojected = true;
+        }
+        out.fidelity = measureFidelity(working, out.result.mesh);
     }
 
     std::ostringstream summary;
     if (!out.repairSummary.empty())
         summary << out.repairSummary << "\n";
-    summary << "selected attempt " << bestAttempt << "/" << out.attempts
-            << " with score " << std::fixed << std::setprecision(1) << out.score;
+    if (bestAttempt <= 0) {
+        summary << "no remeshing engine produced a result";
+    } else {
+        summary << "selected attempt " << bestAttempt << "/" << out.attempts
+                << " (" << out.engineName << ") with score " << std::fixed
+                << std::setprecision(1) << out.score;
+    }
     if (out.usedFallback)
-        summary << " (retried)";
+        summary << " (fallback/retry)";
+    if (out.reprojected)
+        summary << ", reprojected";
+    if (out.fidelity.valid) {
+        summary << "\n  fidelity: max " << std::setprecision(6) << out.fidelity.maxDistance
+                << " (ratio " << std::setprecision(4) << out.fidelity.maxDistanceRatio
+                << "), mean " << std::setprecision(6) << out.fidelity.meanDistance
+                << ", ref->out max " << out.fidelity.maxDistanceToCandidate;
+    }
     for (const auto& entry : out.log) {
         if (!entry.note.empty())
-            summary << "\n  attempt " << entry.attempt << ": " << entry.note;
+            summary << "\n  attempt " << entry.attempt << " [" << entry.engine
+                    << "]: " << entry.note;
+        else if (!entry.ok)
+            summary << "\n  attempt " << entry.attempt << " [" << entry.engine
+                    << "]: failed";
     }
     out.summary = summary.str();
 
     return out;
+}
+
+PipelineResult runPipeline(IRemesherEngine& engine, const Mesh& input,
+    const PipelineOptions& options,
+    ProgressFn progress, void* tag)
+{
+    std::vector<IRemesherEngine*> engines = { &engine };
+    return runPipeline(engines, input, options, progress, tag);
 }
 
 } // namespace retopo

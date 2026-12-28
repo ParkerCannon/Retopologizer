@@ -4,6 +4,9 @@
 #include "retopologizer/eval/mesh_stats.hpp"
 #include "retopologizer/mesh.hpp"
 
+#include <memory>
+#include <vector>
+
 #include <QFutureWatcher>
 #include <QMainWindow>
 #include <QString>
@@ -12,6 +15,7 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
 class QProgressBar;
 class QProgressDialog;
@@ -35,6 +39,7 @@ struct RemeshOutcome {
     double score = 0.0;
     double seconds = 0.0;
     int targetQuads = 0;
+    QString engineName;
     QString diagnostics;
     QString summary;
     QString repairSummary;
@@ -81,6 +86,7 @@ private:
     void openFile();
     void saveFile();
     void saveReport();
+    void browseEnginePath();
     void checkForUpdates();
     void handleUpdateCheck(const UpdateInfo& info);
     void downloadUpdate(const UpdateInfo& info);
@@ -91,6 +97,8 @@ private:
 
     QSpinBox* m_targetQuads = nullptr;
     QComboBox* m_modelType = nullptr;
+    QComboBox* m_engine = nullptr;
+    QLineEdit* m_enginePath = nullptr;
     QDoubleSpinBox* m_adaptivity = nullptr;
     QDoubleSpinBox* m_anisotropy = nullptr;
     QDoubleSpinBox* m_sharpEdge = nullptr;

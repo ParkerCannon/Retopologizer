@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Retopologizer VERSION 0.1.0 LANGUAGES C CXX)
+project(Retopologizer VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,7 +85,9 @@ target_link_libraries(autoremesher_core PUBLIC tbb_static)
 add_library(retopologizer_core STATIC
     core/src/io/obj_io.cpp
     core/src/eval/mesh_stats.cpp
+    core/src/eval/fidelity.cpp
     core/src/engines/autoremesher_engine.cpp
+    core/src/engines/external_command_engine.cpp
     core/src/pipeline/remesh_pipeline.cpp
     core/src/repair/mesh_repair.cpp
     core/src/update/version.cpp
@@ -133,6 +135,14 @@ if(RETOPOLOGIZER_BUILD_TESTS)
     add_executable(retopologizer_version_tests tests/version_test.cpp)
     target_link_libraries(retopologizer_version_tests PRIVATE retopologizer_core)
     add_test(NAME version_compare COMMAND retopologizer_version_tests)
+
+    add_executable(retopologizer_pipeline_tests tests/pipeline_test.cpp)
+    target_link_libraries(retopologizer_pipeline_tests PRIVATE retopologizer_core)
+    add_test(NAME pipeline_select COMMAND retopologizer_pipeline_tests)
+
+    add_executable(retopologizer_fidelity_tests tests/fidelity_test.cpp)
+    target_link_libraries(retopologizer_fidelity_tests PRIVATE retopologizer_core)
+    add_test(NAME fidelity COMMAND retopologizer_fidelity_tests)
 endif()
 
 # --------------------------------------------------------------------------- #

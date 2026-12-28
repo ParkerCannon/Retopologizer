@@ -89,6 +89,22 @@ UpdateInfo failure(const QString& message)
     return info;
 }
 
+QString networkError(const QNetworkReply* reply)
+{
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status == 404)
+        return QStringLiteral("HTTP 404 (Not Found)");
+    if (status >= 400)
+        return QStringLiteral("HTTP %1").arg(status);
+    return reply->errorString();
+}
+
+bool isGitHubLatestReleaseFeed(const QUrl& url)
+{
+    return url.host().compare(QStringLiteral("api.github.com"), Qt::CaseInsensitive) == 0
+        && url.path().contains(QStringLiteral("/releases/latest"), Qt::CaseInsensitive);
+}
+
 } // namespace
 
 UpdateChecker::UpdateChecker(QObject* parent)
@@ -138,7 +154,11 @@ QString UpdateChecker::manifestLocation()
                 return value;
         }
     }
-    return QString();
+
+    // Default to the project's GitHub releases feed so "Check for updates"
+    // works out of the box. Can be overridden via env/config above.
+    return QStringLiteral(
+        "https://api.github.com/repos/ParkerCannon/Retopologizer/releases/latest");
 }
 
 QString UpdateChecker::updaterScriptPath()
@@ -214,16 +234,16 @@ void UpdateChecker::check()
             return;
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
+            if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404
+                && isGitHubLatestReleaseFeed(reply->url())) {
+                emit checkFinished(failure(QStringLiteral(
+                    "No published releases on GitHub yet for ParkerCannon/Retopologizer.\n\n"
+                    "Publish a release containing Retopologizer-<version>-win64.zip "
+                    "and update.json at\nhttps://github.com/ParkerCannon/Retopologizer/releases")));
+                return;
+            }
             emit checkFinished(failure(QStringLiteral("Update check failed: %1")
-                    .arg(reply->errorString())));
-            return;
-        }
-        const int status = reply->attribute(
-                                   QNetworkRequest::HttpStatusCodeAttribute)
-                               .toInt();
-        if (status >= 400) {
-            emit checkFinished(failure(QStringLiteral("Update server returned HTTP %1")
-                    .arg(status)));
+                    .arg(networkError(reply))));
             return;
         }
         handleManifest(reply->readAll(), reply->url());
@@ -261,33 +281,106 @@ void UpdateChecker::handleManifest(const QByteArray& data, const QUrl& baseUrl)
     if (url.isEmpty())
         url = value(obj, "download_url");
 
-    // GitHub release payloads list assets instead of a single URL.
-    if (url.isEmpty() && obj.value(QStringLiteral("assets")).isArray()) {
-        const QJsonArray assets = obj.value(QStringLiteral("assets")).toArray();
-        for (const QJsonValue& entry : assets) {
-            const QJsonObject asset = entry.toObject();
-            const QString name = asset.value(QStringLiteral("name")).toString();
-            if (name.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive)) {
-                url = asset.value(QStringLiteral("browser_download_url")).toString();
-                if (url.isEmpty())
-                    url = asset.value(QStringLiteral("url")).toString();
-                break;
-            }
-        }
-    }
-
     QString hash = value(obj, "sha256");
     if (hash.isEmpty())
         hash = value(obj, "checksum");
+    if (hash.isEmpty())
+        hash = value(obj, "digest");
     if (hash.startsWith(QStringLiteral("sha256:"), Qt::CaseInsensitive))
         hash = hash.mid(7);
-    info.sha256 = hash.toLower();
 
     const QJsonValue sizeValue = obj.value(QStringLiteral("size"));
     if (sizeValue.isDouble())
         info.size = static_cast<qint64>(sizeValue.toDouble());
     else if (sizeValue.isString())
         info.size = sizeValue.toString().toLongLong();
+
+    // GitHub release payloads list assets instead of a single URL. Prefer a
+    // packaged update.json manifest (contains sha256), otherwise use the zip
+    // asset and its digest/size from the GitHub API.
+    if (url.isEmpty() && obj.value(QStringLiteral("assets")).isArray()) {
+        const QJsonArray assets = obj.value(QStringLiteral("assets")).toArray();
+        QJsonObject zipAsset;
+        QJsonObject manifestAsset;
+        for (const QJsonValue& entry : assets) {
+            const QJsonObject asset = entry.toObject();
+            const QString name = asset.value(QStringLiteral("name")).toString().trimmed();
+            const QString lower = name.toLower();
+            if (lower == QStringLiteral("update.json") || lower == QStringLiteral("manifest.json"))
+                manifestAsset = asset;
+            if (zipAsset.isEmpty() && lower.endsWith(QStringLiteral(".zip")))
+                zipAsset = asset;
+        }
+
+        // If the release ships an update manifest asset, fetch it. It carries
+        // the authoritative URL + sha256 produced by package-release.ps1.
+        if (!manifestAsset.isEmpty()) {
+            QString manifestUrl = manifestAsset.value(QStringLiteral("browser_download_url")).toString();
+            if (manifestUrl.isEmpty())
+                manifestUrl = manifestAsset.value(QStringLiteral("url")).toString();
+            const QUrl manifestResolved = resolveLocation(manifestUrl, baseUrl);
+            if (manifestResolved.isValid() && !manifestResolved.isLocalFile()
+                && (manifestResolved.scheme() == QStringLiteral("https")
+                    || manifestResolved.scheme() == QStringLiteral("http"))) {
+                QNetworkRequest request(manifestResolved);
+                request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                    QNetworkRequest::NoLessSafeRedirectPolicy);
+                request.setHeader(QNetworkRequest::UserAgentHeader,
+                    QStringLiteral("Retopologizer/%1").arg(currentVersion()));
+                request.setRawHeader("Accept", "application/json, application/octet-stream");
+                m_reply = m_net->get(request);
+                connect(m_reply, &QNetworkReply::finished, this, [this]() {
+                    QNetworkReply* reply = m_reply;
+                    m_reply = nullptr;
+                    if (!reply)
+                        return;
+                    reply->deleteLater();
+                    if (reply->error() != QNetworkReply::NoError) {
+                        emit checkFinished(failure(QStringLiteral("Update check failed: %1")
+                                .arg(networkError(reply))));
+                        return;
+                    }
+                    handleManifest(reply->readAll(), reply->url());
+                });
+                return;
+            }
+            // Fall through to local/other manifest URL handling below by treating
+            // it as the manifest location.
+            if (manifestResolved.isLocalFile()) {
+                QFile file(manifestResolved.toLocalFile());
+                if (file.open(QIODevice::ReadOnly)) {
+                    handleManifest(file.readAll(), manifestResolved);
+                    return;
+                }
+            }
+        }
+
+        if (!zipAsset.isEmpty()) {
+            url = zipAsset.value(QStringLiteral("browser_download_url")).toString();
+            if (url.isEmpty())
+                url = zipAsset.value(QStringLiteral("url")).toString();
+            if (hash.isEmpty()) {
+                QString digest = zipAsset.value(QStringLiteral("digest")).toString().trimmed();
+                if (digest.startsWith(QStringLiteral("sha256:"), Qt::CaseInsensitive))
+                    digest = digest.mid(7);
+                // GitHub may also expose checksums in other forms; only accept hex sha256.
+                static const QRegularExpression hex256(QStringLiteral("^[0-9a-fA-F]{64}$"));
+                if (hex256.match(digest).hasMatch())
+                    hash = digest;
+            }
+            if (info.size <= 0) {
+                const QJsonValue assetSize = zipAsset.value(QStringLiteral("size"));
+                if (assetSize.isDouble())
+                    info.size = static_cast<qint64>(assetSize.toDouble());
+                else if (assetSize.isString())
+                    info.size = assetSize.toString().toLongLong();
+            }
+        }
+    }
+
+    if (hash.startsWith(QStringLiteral("sha256:"), Qt::CaseInsensitive))
+        hash = hash.mid(7);
+    info.sha256 = hash.toLower();
 
     if (url.isEmpty()) {
         info.error = QStringLiteral(

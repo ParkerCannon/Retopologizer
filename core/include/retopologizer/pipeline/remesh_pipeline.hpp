@@ -1,8 +1,10 @@
 #pragma once
 
 #include "retopologizer/engines/iremesher_engine.hpp"
+#include "retopologizer/eval/fidelity.hpp"
 #include "retopologizer/eval/mesh_stats.hpp"
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,11 @@ struct PipelineOptions {
     // Clean the input (weld seam vertices, drop degenerate/duplicate faces)
     // before running the engine. Clean meshes pass through unchanged.
     bool repairInput = true;
+
+    // Project the result back onto the original (repaired) reference surface.
+    // This preserves topology while tightening geometric drift from remeshing
+    // and smoothing.
+    bool reprojectToInput = true;
 
     // Retry with adjusted parameters when a result is pathological (failed,
     // structurally invalid, or far from the requested density).
@@ -30,6 +37,7 @@ struct PipelineOptions {
 
 struct AttemptInfo {
     int attempt = 0;
+    std::string engine;
     RemeshParams params;
     MeshStats stats;
     bool ok = false;
@@ -42,15 +50,26 @@ struct PipelineResult {
     int attempts = 0;
     bool usedFallback = false;
     bool repaired = false;
+    bool reprojected = false;
     double score = 0.0;
+    std::string engineName;
     std::string repairSummary; // what input repair changed (empty if clean)
     std::string summary;       // human-readable explanation of the selection
+    FidelityStats fidelity;
     std::vector<AttemptInfo> log;
 };
 
-// Runs the engine, validates and scores the result, and (when allowed)
-// retries with a safer/adjusted parameter set before selecting the best
-// attempt. Deterministic for a given input and options.
+// Runs one or more engines, validates and scores each result, retries with a
+// safer/adjusted parameter set when allowed, and selects the best attempt.
+// Engines are tried in order; later engines are used as fallbacks when the
+// best result so far is pathological or missing. Deterministic for a given
+// input and options.
+PipelineResult runPipeline(const std::vector<IRemesherEngine*>& engines,
+    const Mesh& input,
+    const PipelineOptions& options,
+    ProgressFn progress = nullptr, void* tag = nullptr);
+
+// Convenience for a single engine.
 PipelineResult runPipeline(IRemesherEngine& engine, const Mesh& input,
     const PipelineOptions& options,
     ProgressFn progress = nullptr, void* tag = nullptr);

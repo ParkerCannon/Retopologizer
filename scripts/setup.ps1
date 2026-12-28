@@ -151,7 +151,7 @@ function Install-App {
     } elseif (-not (Test-Path $configPath)) {
         [ordered]@{
             manifest = ''
-            _comment = 'Set manifest to a release update.json URL (or file path) to enable the Check for updates button.'
+            _comment = 'Leave empty to check ParkerCannon/Retopologizer on GitHub by default, or set a custom release update.json URL (or file path).'
         } | ConvertTo-Json | Set-Content -Encoding UTF8 $configPath
     }
 

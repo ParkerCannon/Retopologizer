@@ -1,8 +1,8 @@
 # Installing, launching and updating
 
 Retopologizer is a local Windows application. Nothing about remeshing talks to the
-network. The only network use is the optional **Check for updates** button, and it
-is disabled until you configure a release feed.
+network. The only network use is the **Check for updates** button, which checks the
+project's GitHub releases (or a configured manifest) when you click it.
 
 ## One-click install (from source)
 
@@ -56,13 +56,12 @@ powershell -ExecutionPolicy Bypass -File scripts\launch.ps1 -Build
 The latest version label is shown at the bottom of the side panel, next to
 **Check for updates**. Clicking it:
 
-1. reads a release manifest (see below);
+1. checks the GitHub releases page (`ParkerCannon/Retopologizer`) by default, or a configured release manifest;
 2. compares its version with the running build using SemVer rules
    (`0.2.0-rc1 < 0.2.0`, build metadata is ignored);
-3. shows the release notes when a newer version exists;
-4. downloads the archive to `%LOCALAPPDATA%\Retopologizer\updates`;
-5. verifies the SHA-256 checksum and size;
-6. hands the archive to `update.ps1`, closes the app, and restarts into the new
+3. if a newer version exists, automatically downloads the release archive to `%LOCALAPPDATA%\Retopologizer\updates`;
+4. verifies the SHA-256 checksum and size;
+5. hands the archive to `update.ps1`, closes the app, and restarts into the new
    version.
 
 The updater waits for the app to exit, backs up the install to
@@ -76,7 +75,11 @@ you click the button.
 
 ### Configuring the feed
 
-The manifest location is resolved in this order:
+By default the app checks:
+
+`https://api.github.com/repos/ParkerCannon/Retopologizer/releases/latest`
+
+To override it, the manifest location is resolved in this order:
 
 1. `RETOPOLOGIZER_UPDATE_URL` environment variable;
 2. `manifest` in `%LOCALAPPDATA%\Retopologizer\update-config.json`;
@@ -114,9 +117,11 @@ $env:RETOPOLOGIZER_UPDATE_URL = 'D:\releases\update.json'
 - `notes` — optional release notes shown in the dialog.
 
 GitHub's `/releases/latest` JSON is also accepted: `tag_name` supplies the
-version, `body` the notes, and the first `.zip` asset supplies the URL. GitHub
-does not publish a SHA-256, so add one to the release manifest (or host a small
-manifest that wraps the release asset).
+version, `body` the notes, and the first `.zip` asset supplies the URL. For
+GitHub releases, Retopologizer prefers an `update.json` asset (produced by
+`scripts/package-release.ps1`, containing the SHA-256) and otherwise uses the
+zip asset's GitHub-provided `digest`/size when available. A verifiable SHA-256
+is required before a remote archive is installed.
 
 SHA-256 protects against truncated or tampered downloads, but because it lives
 in the same manifest, it is not a signature. Host manifests over HTTPS from a
