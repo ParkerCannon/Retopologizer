@@ -100,7 +100,8 @@ try {
         notes   = $Notes
     }
     $manifestPath = Join-Path $OutDir 'update.json'
-    $manifest | ConvertTo-Json | Set-Content -Encoding UTF8 $manifestPath
+    [IO.File]::WriteAllText($manifestPath,
+        ($manifest | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 
     [ordered]@{
         manifest = [System.Uri]::new((Get-Item -LiteralPath $manifestPath).FullName).AbsoluteUri

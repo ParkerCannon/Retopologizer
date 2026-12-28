@@ -275,11 +275,19 @@ void UpdateChecker::handleManifest(const QByteArray& data, const QUrl& baseUrl)
     if (info.notes.isEmpty())
         info.notes = value(obj, "body");
 
-    QString url = value(obj, "url");
-    if (url.isEmpty())
-        url = value(obj, "downloadUrl");
-    if (url.isEmpty())
-        url = value(obj, "download_url");
+    // GitHub's release JSON has a top-level "url" pointing at the API release
+    // object (not a downloadable archive). For those payloads, resolve the URL
+    // from the assets list instead.
+    const bool githubRelease = obj.value(QLatin1String("tag_name")).isString()
+        && obj.value(QLatin1String("assets")).isArray();
+    QString url;
+    if (!githubRelease) {
+        url = value(obj, "url");
+        if (url.isEmpty())
+            url = value(obj, "downloadUrl");
+        if (url.isEmpty())
+            url = value(obj, "download_url");
+    }
 
     QString hash = value(obj, "sha256");
     if (hash.isEmpty())
